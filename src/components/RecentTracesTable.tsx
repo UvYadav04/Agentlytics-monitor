@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { isRealUserRequest, type TraceSummary } from "@/lib/types";
 import { formatDuration } from "@/lib/formatters";
+import { formatCostUsd } from "@/lib/pricing";
 import { deleteTraces } from "@/lib/api";
 
 interface RecentTracesTableProps {
@@ -314,7 +315,7 @@ export const RecentTracesTable: React.FC<RecentTracesTableProps> = ({
               <th className="pb-2.5 pt-1 font-medium">Traces</th>
               <th className="pb-2.5 pt-1 font-medium">Intent / Route</th>
               <th className="pb-2.5 pt-1 font-medium">Latency</th>
-              <th className="pb-2.5 pt-1 font-medium">Tokens</th>
+              <th className="pb-2.5 pt-1 font-medium">Tokens / Cost</th>
               <th className="pb-2.5 pt-1 font-medium">Status</th>
               <th className="pb-2.5 pt-1 font-medium text-right pr-2">Time ↓</th>
               <th className="pb-2.5 pt-1 font-medium text-center w-12">Action</th>
@@ -434,9 +435,16 @@ export const RecentTracesTable: React.FC<RecentTracesTableProps> = ({
                       {latencyStr}
                     </td>
 
-                    {/* 5. Tokens */}
+                    {/* 5. Tokens & Cost */}
                     <td className="py-3 font-mono text-slate-300 whitespace-nowrap">
-                      {tokensStr}
+                      <div className="flex flex-col">
+                        <span>{tokensStr}</span>
+                        {t.cost_usd !== undefined && t.cost_usd > 0 && (
+                          <span className="text-[10px] text-emerald-400/90">
+                            {formatCostUsd(t.cost_usd)}
+                          </span>
+                        )}
+                      </div>
                     </td>
 
                     {/* 6. Status */}

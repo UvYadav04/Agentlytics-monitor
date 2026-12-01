@@ -27,6 +27,7 @@ import {
 } from "@/lib/api";
 import { emptyTelemetryData } from "@/lib/emptyTelemetry";
 import { formatDuration, formatTokens } from "@/lib/formatters";
+import { formatCostUsd } from "@/lib/pricing";
 import type { DashboardTelemetry, TraceTree } from "@/lib/types";
 
 export default function MonitoringDashboard() {
@@ -137,6 +138,7 @@ export default function MonitoringDashboard() {
   const toolStats = telemetry.toolStats || [];
   const llmStatsByCaller = telemetry.llmStatsByCaller || [];
   const llmStatsByProvider = telemetry.llmStatsByProvider || [];
+  const modelStats = telemetry.modelStats || [];
   const slowestSpans = telemetry.slowestSpans;
   const failedTraces = traces.filter((t) => t.status === "Error" || t.error_count > 0);
 
@@ -429,6 +431,68 @@ export default function MonitoringDashboard() {
                   subtitle="Failure rates per pipeline role"
                   items={llmStatsByCaller}
                 />
+              </div>
+
+              {/* Per-Model Token Usage & Cost Breakdown */}
+              <div className="rounded-xl border border-[#1E293B] bg-[#0F172A] p-5 shadow-card">
+                <div className="flex items-center justify-between mb-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">Model Token Usage &amp; Cost</h3>
+                    <p className="text-[11px] text-slate-400">
+                      Prompt/completion tokens, USD cost, latency, and TTFT per provider and model
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono text-emerald-400">
+                    Total: {formatCostUsd(telemetry.metrics.totalCostUsd)}
+                  </span>
+                </div>
+                {modelStats.length > 0 ? (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-[#1E293B] text-[11px] text-slate-400">
+                          <th className="py-2 pr-3 font-medium">Provider / Model</th>
+                          <th className="py-2 px-3 font-medium text-right">Calls</th>
+                          <th className="py-2 px-3 font-medium text-right">Input Tok</th>
+                          <th className="py-2 px-3 font-medium text-right">Output Tok</th>
+                          <th className="py-2 px-3 font-medium text-right">Total Tok</th>
+                          <th className="py-2 px-3 font-medium text-right">p50 / p95</th>
+                          <th className="py-2 px-3 font-medium text-right">TTFT</th>
+                          <th className="py-2 pl-3 font-medium text-right">Cost (USD)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1E293B]/50 font-mono">
+                        {modelStats.map((m) => (
+                          <tr key={`${m.provider}::${m.model}`} className="hover:bg-[#131F37]/60">
+                            <td className="py-2.5 pr-3 font-sans">
+                              <span className="text-slate-100 font-medium">{m.model}</span>
+                              <span className="ml-2 rounded bg-[#131F37] border border-[#1E293B] px-1.5 py-0.5 text-[10px] font-mono text-cyan-300">
+                                {m.provider}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-300">{m.total_calls.toLocaleString()}</td>
+                            <td className="py-2.5 px-3 text-right text-slate-400">{m.prompt_tokens.toLocaleString()}</td>
+                            <td className="py-2.5 px-3 text-right text-slate-400">{m.completion_tokens.toLocaleString()}</td>
+                            <td className="py-2.5 px-3 text-right text-slate-200">{m.total_tokens.toLocaleString()}</td>
+                            <td className="py-2.5 px-3 text-right text-slate-300">
+                              {formatDuration(m.p50_duration_ms)} / {formatDuration(m.p95_duration_ms)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right text-slate-400">
+                              {m.avg_ttft_ms != null ? `${m.avg_ttft_ms.toFixed(0)} ms` : "—"}
+                            </td>
+                            <td className="py-2.5 pl-3 text-right text-emerald-400 font-semibold">
+                              {formatCostUsd(m.total_cost_usd)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500 py-4 text-center">
+                    No model-level token usage recorded for the selected filters.
+                  </p>
+                )}
               </div>
 
               {/* Slowest Operations */}

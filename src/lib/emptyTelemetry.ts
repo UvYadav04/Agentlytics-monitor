@@ -12,6 +12,7 @@ export const emptyTelemetryData: DashboardTelemetry = {
     totalTokens: 0,
     inputTokens: 0,
     outputTokens: 0,
+    totalCostUsd: 0,
     llmCallsCount: 0,
     databaseCallsCount: 0,
   },
@@ -21,6 +22,7 @@ export const emptyTelemetryData: DashboardTelemetry = {
   toolStats: [],
   llmStatsByCaller: [],
   llmStatsByProvider: [],
+  modelStats: [],
   recentTraces: [],
   slowestSpans: [],
 };

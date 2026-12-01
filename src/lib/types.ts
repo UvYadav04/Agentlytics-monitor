@@ -156,6 +156,23 @@ export interface TelemetryFilters {
   maxDurationMs?: number | null;
 }
 
+export interface ModelBreakdownStat {
+  provider: string;
+  model: string;
+  total_calls: number;
+  error_count: number;
+  error_rate_pct: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  avg_cost_per_call_usd: number;
+  avg_duration_ms: number;
+  p50_duration_ms: number;
+  p95_duration_ms: number;
+  avg_ttft_ms?: number | null;
+}
+
 export interface OverviewMetrics {
   totalTraces: number;
   totalSpans: number;
@@ -167,6 +184,7 @@ export interface OverviewMetrics {
   totalTokens: number;
   inputTokens: number;
   outputTokens: number;
+  totalCostUsd?: number;
   llmCallsCount: number;
   databaseCallsCount: number;
 }
@@ -198,6 +216,7 @@ export interface DashboardTelemetry {
   toolStats: BreakdownStat[];
   llmStatsByCaller: BreakdownStat[];
   llmStatsByProvider: BreakdownStat[];
+  modelStats?: ModelBreakdownStat[];
   recentTraces: TraceSummary[];
   slowestSpans: SpanRecord[];
 }

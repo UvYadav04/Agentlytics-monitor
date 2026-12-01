@@ -59,6 +59,7 @@ function normalizeOverviewPayload(data: any): DashboardTelemetry {
     toolStats: data.toolStats || [],
     llmStatsByCaller: data.llmStatsByCaller || [],
     llmStatsByProvider: data.llmStatsByProvider || [],
+    modelStats: data.modelStats || [],
     recentTraces: (data.recentTraces || []).filter(isRealUserRequest),
     slowestSpans: data.slowestSpans || [],
   };

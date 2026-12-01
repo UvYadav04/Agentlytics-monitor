@@ -2,6 +2,7 @@
 
 import React from "react";
 import type { OverviewMetrics } from "@/lib/types";
+import { formatCostUsd } from "@/lib/pricing";
 
 interface StatsCardsProps {
   metrics?: OverviewMetrics;
@@ -18,6 +19,7 @@ export const StatsCards: React.FC<StatsCardsProps> = ({ metrics }) => {
   const totalTokens = metrics?.totalTokens ?? 0;
   const inputTokens = metrics?.inputTokens ?? 0;
   const outputTokens = metrics?.outputTokens ?? 0;
+  const totalCostUsd = metrics?.totalCostUsd ?? 0;
   const llmCallsCount = metrics?.llmCallsCount ?? 0;
   const databaseCallsCount = metrics?.databaseCallsCount ?? 0;
 
@@ -41,15 +43,15 @@ export const StatsCards: React.FC<StatsCardsProps> = ({ metrics }) => {
       subtextColor: errorRatePct > 5 ? "text-amber-400" : errorRatePct > 0 ? "text-emerald-400" : "text-slate-500",
     },
     {
-      title: "Tokens",
-      value: `${(totalTokens / 1_000_000).toFixed(2)} M`,
-      subtext: `In ${(inputTokens / 1_000_000).toFixed(2)} M • Out ${(outputTokens / 1_000_000).toFixed(2)} M`,
-      subtextColor: "text-slate-400",
+      title: "Tokens & Cost",
+      value: totalTokens >= 100000 ? `${(totalTokens / 1_000_000).toFixed(2)} M` : totalTokens.toLocaleString(),
+      subtext: `${formatCostUsd(totalCostUsd)} • In ${inputTokens.toLocaleString()} / Out ${outputTokens.toLocaleString()}`,
+      subtextColor: totalCostUsd > 0 ? "text-emerald-400" : "text-slate-400",
     },
     {
       title: "LLM Invocations",
       value: llmCallsCount.toLocaleString(),
-      subtext: llmCallsCount > 0 ? "DeepInfra & Groq calls" : "0 LLM calls",
+      subtext: llmCallsCount > 0 ? "Tracked across providers" : "0 LLM calls",
       subtextColor: llmCallsCount > 0 ? "text-indigo-400" : "text-slate-500",
     },
     {

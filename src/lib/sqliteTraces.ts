@@ -1,11 +1,13 @@
 import fs from "fs";
 import path from "path";
+import { calculateCostUsd, normalizeProvider } from "./pricing";
 import { isRealUserRequest } from "./types";
 import type {
   BreakdownStat,
   ComponentStat,
   DashboardTelemetry,
   LatencyBucket,
+  ModelBreakdownStat,
   SpanRecord,
   StepTimelinePoint,
   StepType,
@@ -164,6 +166,9 @@ interface LightSpanRow {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
+  provider: string;
+  model: string;
+  cost_usd: number;
   tags: Record<string, any>;
   created_at: string;
 }
@@ -801,12 +806,26 @@ export function queryDashboardOverviewFromDb(filters: TelemetryFilters = {}): Da
     const errorRatePct = totalTraces > 0 ? Number(((failedTraces / totalTraces) * 100).toFixed(2)) : 0;
 
     // 2. Load spans in time window for accurate parent attribution + percentile breakdowns
+    const tableCols = new Set(
+      (db.prepare("PRAGMA table_info(spans)").all() as any[]).map((c) => String(c.name))
+    );
+    const hasProviderCol = tableCols.has("provider");
+    const hasModelCol = tableCols.has("model");
+    const hasCostCol = tableCols.has("cost_usd");
+    const extraCols = [
+      hasProviderCol ? "provider" : "NULL as provider",
+      hasModelCol ? "model" : "NULL as model",
+      hasCostCol ? "cost_usd" : "0.0 as cost_usd",
+    ].join(", ");
+
     const spanWhereSql = cutoffSec !== null ? "WHERE start_time >= ?" : "";
     const spanSelectSql = `
       SELECT
         span_id, trace_id, parent_span_id, step_name, component, step_type, status,
         start_time, end_time, duration_ms, ttft_ms,
-        prompt_tokens, completion_tokens, total_tokens, tags_json, created_at
+        prompt_tokens, completion_tokens, total_tokens,
+        ${extraCols},
+        inputs_json, metrics_json, tags_json, created_at
       FROM spans
       ${spanWhereSql}
     `;
@@ -814,24 +833,56 @@ export function queryDashboardOverviewFromDb(filters: TelemetryFilters = {}): Da
       ? db.prepare(spanSelectSql).all(cutoffSec)
       : db.prepare(spanSelectSql).all()) as any[];
 
-    const allWindowSpans: LightSpanRow[] = rawSpanRows.map((r) => ({
-      span_id: r.span_id,
-      trace_id: r.trace_id,
-      parent_span_id: r.parent_span_id || null,
-      step_name: r.step_name || "",
-      component: r.component || "",
-      step_type: (r.step_type || "custom") as StepType,
-      status: r.status || "success",
-      start_time: Number(r.start_time || 0),
-      end_time: Number(r.end_time || 0),
-      duration_ms: Number(r.duration_ms || 0),
-      ttft_ms: r.ttft_ms !== null && r.ttft_ms !== undefined ? Number(r.ttft_ms) : null,
-      prompt_tokens: Number(r.prompt_tokens || 0),
-      completion_tokens: Number(r.completion_tokens || 0),
-      total_tokens: Number(r.total_tokens || 0),
-      tags: parseJsonSafe(r.tags_json, {}),
-      created_at: r.created_at || "",
-    }));
+    const allWindowSpans: LightSpanRow[] = rawSpanRows.map((r) => {
+      const tags = parseJsonSafe(r.tags_json, {});
+      const inputs = parseJsonSafe(r.inputs_json, {});
+      const metrics = parseJsonSafe(r.metrics_json, {});
+      const comp = String(r.component || "");
+      const rawProv =
+        r.provider ||
+        metrics?.provider ||
+        tags?.provider ||
+        inputs?.provider ||
+        (comp.startsWith("llm.") ? comp.slice(4) : comp);
+      const prov = normalizeProvider(rawProv);
+      const rawModel = metrics?.model || r.model || tags?.model || inputs?.model || "";
+      const model =
+        rawModel && String(rawModel).trim().toLowerCase() !== "default"
+          ? String(rawModel).trim()
+          : "default";
+      const pTok = Number(r.prompt_tokens || 0);
+      const cTok = Number(r.completion_tokens || 0);
+      const tTok = Number(r.total_tokens || pTok + cTok);
+      const rawCost = Number(r.cost_usd || metrics?.cost_usd || 0);
+      const costUsd =
+        rawCost > 0
+          ? rawCost
+          : r.step_type === "llm" && (pTok > 0 || cTok > 0)
+            ? calculateCostUsd(prov, model, pTok, cTok)
+            : 0;
+
+      return {
+        span_id: r.span_id,
+        trace_id: r.trace_id,
+        parent_span_id: r.parent_span_id || null,
+        step_name: r.step_name || "",
+        component: comp,
+        step_type: (r.step_type || "custom") as StepType,
+        status: r.status || "success",
+        start_time: Number(r.start_time || 0),
+        end_time: Number(r.end_time || 0),
+        duration_ms: Number(r.duration_ms || 0),
+        ttft_ms: r.ttft_ms !== null && r.ttft_ms !== undefined ? Number(r.ttft_ms) : null,
+        prompt_tokens: pTok,
+        completion_tokens: cTok,
+        total_tokens: tTok,
+        provider: prov,
+        model,
+        cost_usd: costUsd,
+        tags,
+        created_at: r.created_at || "",
+      };
+    });
 
     // Build parent lookup BEFORE duration filtering so child LLM calls keep their agent/hypothesis parent attribution
     const spanById = new Map<string, LightSpanRow>();
@@ -852,6 +903,9 @@ export function queryDashboardOverviewFromDb(filters: TelemetryFilters = {}): Da
     const totalTokens = filteredSpans.reduce(
       (acc, s) => acc + (s.total_tokens || s.prompt_tokens + s.completion_tokens),
       0
+    );
+    const totalCostUsd = Number(
+      filteredSpans.reduce((acc, s) => acc + (s.cost_usd || 0), 0).toFixed(6)
     );
     const llmCalls = filteredSpans.filter((s) => s.step_type === "llm").length;
     const databaseCalls = filteredSpans.filter((s) => s.step_type === "database").length;
@@ -1017,6 +1071,46 @@ export function queryDashboardOverviewFromDb(filters: TelemetryFilters = {}): Da
       )
       .sort((a, b) => b.total_calls - a.total_calls);
 
+    // 4e. LLM Stats by (Provider, Model) with cost
+    const modelGroups = new Map<string, { provider: string; model: string; spans: LightSpanRow[] }>();
+    for (const s of filteredSpans) {
+      if (s.step_type !== "llm") continue;
+      const mKey = `${s.provider}::${s.model}`;
+      if (!modelGroups.has(mKey)) {
+        modelGroups.set(mKey, { provider: s.provider, model: s.model, spans: [] });
+      }
+      modelGroups.get(mKey)!.spans.push(s);
+    }
+    const modelStats: ModelBreakdownStat[] = Array.from(modelGroups.values())
+      .map(({ provider, model, spans }) => {
+        const calls = spans.length;
+        const errCnt = spans.filter((s) => s.status === "error").length;
+        const durs = spans.map((s) => s.duration_ms).filter((d) => !isNaN(d) && d >= 0).sort((a, b) => a - b);
+        const ttfts = spans.map((s) => s.ttft_ms).filter((t): t is number => t !== null && !isNaN(t));
+        const pTok = spans.reduce((acc, s) => acc + s.prompt_tokens, 0);
+        const cTok = spans.reduce((acc, s) => acc + s.completion_tokens, 0);
+        const tTok = spans.reduce((acc, s) => acc + s.total_tokens, 0);
+        const totCost = Number(spans.reduce((acc, s) => acc + (s.cost_usd || 0), 0).toFixed(6));
+        const avgDur = durs.length > 0 ? durs.reduce((a, b) => a + b, 0) / durs.length : 0;
+        return {
+          provider,
+          model,
+          total_calls: calls,
+          error_count: errCnt,
+          error_rate_pct: calls > 0 ? Number(((errCnt / calls) * 100).toFixed(2)) : 0,
+          prompt_tokens: pTok,
+          completion_tokens: cTok,
+          total_tokens: tTok,
+          total_cost_usd: totCost,
+          avg_cost_per_call_usd: calls > 0 ? Number((totCost / calls).toFixed(6)) : 0,
+          avg_duration_ms: Number(avgDur.toFixed(1)),
+          p50_duration_ms: Number(percentile(durs, 0.5).toFixed(1)),
+          p95_duration_ms: Number(percentile(durs, 0.95).toFixed(1)),
+          avg_ttft_ms: ttfts.length > 0 ? Number((ttfts.reduce((a, b) => a + b, 0) / ttfts.length).toFixed(1)) : null,
+        };
+      })
+      .sort((a, b) => b.total_cost_usd - a.total_cost_usd || b.total_tokens - a.total_tokens);
+
     // 5. Slowest spans (filtered by time window and duration)
     const slowestClauses: string[] = [];
     const slowestParams: any[] = [];
@@ -1043,12 +1137,25 @@ export function queryDashboardOverviewFromDb(filters: TelemetryFilters = {}): Da
     const slowestRows = db.prepare(slowestQuery).all(...slowestParams) as any[];
     const slowestSpans = slowestRows.map(rowToSpan);
 
+    // Map trace/investigation cost from loaded spans so recentTraces shows accurate per-query cost
+    const costByRequestId = new Map<string, number>();
+    for (const s of allWindowSpans) {
+      if (s.cost_usd > 0) {
+        const reqId = (s.tags?.investigation_id && String(s.tags.investigation_id)) || s.trace_id;
+        costByRequestId.set(reqId, (costByRequestId.get(reqId) || 0) + s.cost_usd);
+      }
+    }
+
     // 6. Recent requests (strictly USER REQUESTS only, excluding raw internal steps)
     const recentQuery = buildUserRequestSelectSql(whereSql, havingDurationSql, "ORDER BY start_time DESC LIMIT 100");
     const recentRows = db.prepare(recentQuery).all(...whereParams, ...havingDurationParams) as any[];
     const dbRecentTraces: TraceSummary[] = recentRows
       .map(mapRequestRowToSummary)
-      .filter((t): t is TraceSummary => t !== null);
+      .filter((t): t is TraceSummary => t !== null)
+      .map((t) => ({
+        ...t,
+        cost_usd: Number((costByRequestId.get(t.trace_id) || 0).toFixed(6)),
+      }));
 
     db.close();
 
@@ -1075,6 +1182,7 @@ export function queryDashboardOverviewFromDb(filters: TelemetryFilters = {}): Da
         totalTokens,
         inputTokens: promptTokens,
         outputTokens: completionTokens,
+        totalCostUsd,
         llmCallsCount: llmCalls,
         databaseCallsCount: databaseCalls,
       },
@@ -1084,6 +1192,7 @@ export function queryDashboardOverviewFromDb(filters: TelemetryFilters = {}): Da
       toolStats,
       llmStatsByCaller,
       llmStatsByProvider,
+      modelStats,
       slowestSpans,
       recentTraces,
     };
