@@ -94,9 +94,9 @@ export async function fetchDashboardOverview(filters?: TelemetryFilters): Promis
   const internalRes = await fetchJsonWithTimeout<any>(`${INTERNAL_API}/overview${suffix}`);
   if (internalRes?.data?.metrics) {
     const normalized = normalizeOverviewPayload(internalRes.data);
-    // Only trust an empty response from internal API if it came from an authoritative source
+    // Trust empty responses from backend, or any response that actually has telemetry rows;
+    // if local SQLite returned 0 rows, still give EXTERNAL_API a chance in case of volume mismatch.
     if (
-      internalRes.source === "sqlite" ||
       internalRes.source === "backend" ||
       hasOverviewData(internalRes.data)
     ) {
@@ -124,7 +124,6 @@ export async function fetchTraces(limit: number = 50, offset: number = 0, status
   if (internalRes?.data && Array.isArray(internalRes.data.traces)) {
     const filtered = internalRes.data.traces.filter(isRealUserRequest);
     if (
-      internalRes.source === "sqlite" ||
       internalRes.source === "backend" ||
       filtered.length > 0
     ) {

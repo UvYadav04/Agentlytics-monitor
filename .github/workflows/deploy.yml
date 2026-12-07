@@ -38,7 +38,36 @@ jobs:
             mkdir -p ~/agentlytics/monitoring
             mkdir -p ~/agentlytics/server/traces
             chmod -R 777 ~/agentlytics/server/traces 2>/dev/null || true
-            cat << 'EOF' > ~/agentlytics/monitoring/docker-compose.yml
+
+            if docker volume inspect dataanalyzer_traces_data >/dev/null 2>&1; then
+              echo "Detected Docker named volume dataanalyzer_traces_data; mounting it at /app/traces..."
+              cat << 'EOF' > ~/agentlytics/monitoring/docker-compose.yml
+            services:
+              monitoring:
+                image: itzdineshyadav/data-analyzer:monitoring
+                container_name: data-analyzer-monitoring
+                restart: unless-stopped
+                user: "0:0"
+                ports:
+                  - "3001:3001"
+                extra_hosts:
+                  - "host.docker.internal:host-gateway"
+                environment:
+                  - MONITORING_TRACES_DIR=/app/traces
+                  - MONITORING_DB_PATH=/app/traces/traces.db
+                  - API_URL=http://host.docker.internal:8000/api
+                volumes:
+                  - traces_data:/app/traces
+                  - ../server/traces:/app/traces-host
+
+            volumes:
+              traces_data:
+                external: true
+                name: dataanalyzer_traces_data
+            EOF
+            else
+              echo "Named volume dataanalyzer_traces_data not found; mounting ../server/traces at /app/traces..."
+              cat << 'EOF' > ~/agentlytics/monitoring/docker-compose.yml
             services:
               monitoring:
                 image: itzdineshyadav/data-analyzer:monitoring
@@ -57,6 +86,7 @@ jobs:
                   - ../server/traces:/app/traces
                   - ../server/traces:/app/traces-host
             EOF
+            fi
 
             echo "Stopping old monitoring container..."
             docker stop data-analyzer-monitoring 2>/dev/null || true

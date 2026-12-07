@@ -13,7 +13,7 @@ export async function GET(request: NextRequest) {
 
     // 1. Direct from bound volume /app/traces/traces.db
     const tracesFromDb = queryTracesListFromDb(limit, offset, status);
-    if (tracesFromDb !== null) {
+    if (tracesFromDb !== null && tracesFromDb.length > 0) {
       return NextResponse.json(
         {
           limit,
@@ -25,16 +25,32 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // 2. Proxy to backend API if available
+    // 2. Proxy to backend API if local DB is missing or empty
     const backendData = await fetchBackendJson<any>(
       `/monitoring/traces?${searchParams.toString()}`,
       {},
       15000
     );
-    if (backendData && Array.isArray(backendData.traces)) {
+    if (
+      backendData &&
+      Array.isArray(backendData.traces) &&
+      (backendData.traces.length > 0 || tracesFromDb === null)
+    ) {
       return NextResponse.json(backendData, {
         headers: { [MONITORING_SOURCE_HEADER]: "backend" },
       });
+    }
+
+    if (tracesFromDb !== null) {
+      return NextResponse.json(
+        {
+          limit,
+          offset,
+          count: 0,
+          traces: [],
+        },
+        { headers: { [MONITORING_SOURCE_HEADER]: "sqlite" } }
+      );
     }
 
     // 3. Fallback: Clean empty trace list
