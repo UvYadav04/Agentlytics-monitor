@@ -447,7 +447,7 @@ const USER_REQUEST_HAVING_SQL = `
 const REQUEST_GROUP_EXPR = "COALESCE(NULLIF(json_extract(t.tags_json, '$.investigation_id'), ''), t.trace_id)";
 const SPAN_GROUP_EXPR = "COALESCE(NULLIF(json_extract(s.tags_json, '$.investigation_id'), ''), s.trace_id)";
 
-function buildUserRequestSelectSql(whereSql: string, extraHavingSql: string, orderAndLimitSql: string): string {
+function buildUserRequestAggSql(whereSql: string, extraHavingSql: string, orderAndLimitSql: string): string {
   return `
     SELECT
       ${REQUEST_GROUP_EXPR} as request_id,
@@ -460,21 +460,7 @@ function buildUserRequestSelectSql(whereSql: string, extraHavingSql: string, ord
       SUM(t.completion_tokens) as total_completion_tokens,
       SUM(t.total_tokens) as total_tokens,
       MAX(t.created_at) as created_at,
-      MAX(CASE WHEN json_extract(t.tags_json, '$.investigation_id') IS NOT NULL AND json_extract(t.tags_json, '$.investigation_id') != '' THEN 1 ELSE 0 END) as has_investigation_id,
-      (SELECT s.step_name FROM spans s
-       WHERE ${SPAN_GROUP_EXPR} = ${REQUEST_GROUP_EXPR}
-       ORDER BY CASE WHEN s.step_type = 'agent' THEN 0 WHEN s.step_type = 'router' THEN 1 ELSE 2 END, s.start_time ASC LIMIT 1) as root_step_name,
-      (SELECT s.component FROM spans s
-       WHERE ${SPAN_GROUP_EXPR} = ${REQUEST_GROUP_EXPR}
-       ORDER BY CASE WHEN s.step_type = 'agent' THEN 0 WHEN s.step_type = 'router' THEN 1 ELSE 2 END, s.start_time ASC LIMIT 1) as root_component,
-      (SELECT s.inputs_json FROM spans s
-       WHERE ${SPAN_GROUP_EXPR} = ${REQUEST_GROUP_EXPR}
-         AND (s.inputs_json LIKE '%"objective"%' OR s.inputs_json LIKE '%"query"%' OR s.inputs_json LIKE '%"question"%' OR s.inputs_json LIKE '%"prompt"%')
-       ORDER BY CASE WHEN s.step_type IN ('agent', 'router') THEN 0 ELSE 1 END, s.start_time ASC LIMIT 1) as query_inputs,
-      (SELECT s.tags_json FROM spans s
-       WHERE ${SPAN_GROUP_EXPR} = ${REQUEST_GROUP_EXPR}
-         AND (s.tags_json LIKE '%"query"%' OR s.tags_json LIKE '%"objective"%' OR s.tags_json LIKE '%"investigation_id"%')
-       ORDER BY CASE WHEN s.tags_json LIKE '%"query"%' THEN 0 ELSE 1 END, s.start_time ASC LIMIT 1) as query_tags
+      MAX(CASE WHEN json_extract(t.tags_json, '$.investigation_id') IS NOT NULL AND json_extract(t.tags_json, '$.investigation_id') != '' THEN 1 ELSE 0 END) as has_investigation_id
     FROM spans t
     ${whereSql}
     GROUP BY request_id
@@ -482,6 +468,136 @@ function buildUserRequestSelectSql(whereSql: string, extraHavingSql: string, ord
       ${extraHavingSql}
     ${orderAndLimitSql}
   `;
+}
+
+interface RequestMeta {
+  root_step_name: string;
+  root_component: string;
+  query: string;
+  user_id: string;
+  route: string;
+}
+
+/**
+ * Fetches request summaries in two linear passes instead of correlated subqueries:
+ * 1) Aggregate metrics per request_id with LIMIT/OFFSET.
+ * 2) Load only small scalar metadata fields for the matched request_ids.
+ */
+function queryUserRequestsFromDb(
+  db: any,
+  whereSql: string,
+  extraHavingSql: string,
+  orderAndLimitSql: string,
+  params: any[]
+): TraceSummary[] {
+  const aggSql = buildUserRequestAggSql(whereSql, extraHavingSql, orderAndLimitSql);
+  const aggRows = db.prepare(aggSql).all(...params) as any[];
+  if (aggRows.length === 0) return [];
+
+  const targetIds = new Set<string>();
+  let minStart = Infinity;
+  let maxEnd = -Infinity;
+  for (const r of aggRows) {
+    if (r.request_id) targetIds.add(String(r.request_id));
+    const st = Number(r.start_time || 0);
+    const en = Number(r.end_time || st);
+    if (st < minStart) minStart = st;
+    if (en > maxEnd) maxEnd = en;
+  }
+
+  const metaById = new Map<string, RequestMeta>();
+  if (targetIds.size > 0 && Number.isFinite(minStart) && Number.isFinite(maxEnd)) {
+    const metaRows = db
+      .prepare(
+        `
+        SELECT
+          ${SPAN_GROUP_EXPR} as request_id,
+          s.step_name,
+          s.component,
+          s.step_type,
+          s.start_time,
+          json_extract(s.inputs_json, '$.objective') as inp_objective,
+          json_extract(s.inputs_json, '$.query') as inp_query,
+          json_extract(s.inputs_json, '$.question') as inp_question,
+          json_extract(s.inputs_json, '$.prompt') as inp_prompt,
+          CASE
+            WHEN json_extract(s.tags_json, '$.query') IS NULL
+             AND json_extract(s.tags_json, '$.objective') IS NULL
+             AND json_extract(s.inputs_json, '$.objective') IS NULL
+             AND json_extract(s.inputs_json, '$.query') IS NULL
+             AND json_extract(s.inputs_json, '$.question') IS NULL
+             AND json_extract(s.inputs_json, '$.prompt') IS NULL
+             AND s.inputs_json LIKE '%"messages"%'
+            THEN json_extract(s.inputs_json, '$.messages')
+            ELSE NULL
+          END as inp_messages_json,
+          json_extract(s.tags_json, '$.query') as tag_query,
+          json_extract(s.tags_json, '$.objective') as tag_objective,
+          json_extract(s.tags_json, '$.user_email') as tag_user_email,
+          json_extract(s.tags_json, '$.user_id') as tag_user_id,
+          json_extract(s.tags_json, '$.route') as tag_route
+        FROM spans s
+        WHERE s.start_time >= ? AND s.start_time <= ?
+        ORDER BY CASE WHEN s.step_type = 'agent' THEN 0 WHEN s.step_type = 'router' THEN 1 ELSE 2 END, s.start_time ASC
+        `
+      )
+      .all(minStart - 60, maxEnd + 60) as any[];
+
+    for (const m of metaRows) {
+      const reqId = m.request_id ? String(m.request_id) : "";
+      if (!reqId || !targetIds.has(reqId)) continue;
+
+      let entry = metaById.get(reqId);
+      if (!entry) {
+        entry = {
+          root_step_name: m.step_name || "",
+          root_component: m.component || "",
+          query: "",
+          user_id: "",
+          route: "",
+        };
+        metaById.set(reqId, entry);
+      }
+
+      if (!entry.query) {
+        const msgArr = m.inp_messages_json ? parseJsonSafe(m.inp_messages_json, null) : null;
+        entry.query = extractUserQueryFromPayloads(
+          {
+            objective: m.inp_objective,
+            query: m.inp_query,
+            question: m.inp_question,
+            prompt: m.inp_prompt,
+            messages: msgArr,
+          },
+          {
+            query: m.tag_query,
+            objective: m.tag_objective,
+          }
+        );
+      }
+      if (!entry.user_id) {
+        entry.user_id = m.tag_user_email || m.tag_user_id || "";
+      }
+      if (!entry.route && m.tag_route) {
+        entry.route = String(m.tag_route);
+      }
+    }
+  }
+
+  return aggRows
+    .map((d) => {
+      const requestId = String(d.request_id || d.trace_id || "");
+      const meta = metaById.get(requestId);
+      return mapRequestRowToSummary({
+        ...d,
+        root_step_name: meta?.root_step_name || "",
+        root_component: meta?.root_component || "",
+        extracted_query: meta?.query || "",
+        extracted_user_id: meta?.user_id || "",
+        extracted_route: meta?.route || "",
+      });
+    })
+    .filter((t): t is TraceSummary => t !== null);
 }
 
 function extractUserQueryFromPayloads(queryInputs: any, queryTags: any): string {
@@ -529,11 +645,15 @@ function classifyIntentAndRoute(stepName: string, component: string, requestId: 
 function mapRequestRowToSummary(d: any): TraceSummary | null {
   const stepName = d.root_step_name || "";
   const component = d.root_component || "";
-  const queryInputs = parseJsonSafe(d.query_inputs, {});
-  const queryTags = parseJsonSafe(d.query_tags, {});
   const requestId = d.request_id || d.trace_id;
 
-  let q = extractUserQueryFromPayloads(queryInputs, queryTags);
+  let q = typeof d.extracted_query === "string" ? d.extracted_query.trim() : "";
+  let queryTags: any = null;
+  if (!q && (d.query_inputs || d.query_tags)) {
+    const queryInputs = parseJsonSafe(d.query_inputs, {});
+    queryTags = parseJsonSafe(d.query_tags, {});
+    q = extractUserQueryFromPayloads(queryInputs, queryTags);
+  }
   if (!q && Number(d.has_investigation_id) === 1) {
     q = `Investigation ${requestId}`;
   }
@@ -543,7 +663,7 @@ function mapRequestRowToSummary(d: any): TraceSummary | null {
 
   const candidate: TraceSummary = {
     trace_id: requestId,
-    user_id: queryTags?.user_email || queryTags?.user_id || "usr_prod",
+    user_id: d.extracted_user_id || queryTags?.user_email || queryTags?.user_id || "usr_prod",
     intent: "",
     route: "",
     status: "OK",
@@ -571,7 +691,7 @@ function mapRequestRowToSummary(d: any): TraceSummary | null {
   const isTimeout = durMs > 30000;
 
   candidate.intent = intent;
-  candidate.route = queryTags?.route || route;
+  candidate.route = d.extracted_route || queryTags?.route || route;
   candidate.status = isErr ? "Error" : isTimeout ? "Timeout" : "OK";
   return candidate;
 }
@@ -626,6 +746,9 @@ function loadInvestigationSummariesFromFiles(
   existingIds: Set<string>,
   options: { limit?: number; cutoffSec?: number | null; minDurationMs?: number | null; maxDurationMs?: number | null } = {}
 ): TraceSummary[] {
+  const maxRead = Math.max(0, (options.limit ?? 100) - existingIds.size);
+  if (maxRead <= 0) return [];
+
   const invDir = resolveInvestigationsDir(dbPath);
   if (!invDir) return [];
 
@@ -644,7 +767,6 @@ function loadInvestigationSummariesFromFiles(
       .filter((item) => !existingIds.has(item.id))
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-    const maxRead = options.limit ?? 100;
     const summaries: TraceSummary[] = [];
 
     for (const item of entries) {
@@ -825,7 +947,19 @@ export function queryDashboardOverviewFromDb(filters: TelemetryFilters = {}): Da
         start_time, end_time, duration_ms, ttft_ms,
         prompt_tokens, completion_tokens, total_tokens,
         ${extraCols},
-        inputs_json, metrics_json, tags_json, created_at
+        json_extract(inputs_json, '$.provider') as input_provider,
+        json_extract(inputs_json, '$.model') as input_model,
+        json_extract(metrics_json, '$.provider') as metric_provider,
+        json_extract(metrics_json, '$.model') as metric_model,
+        json_extract(metrics_json, '$.cost_usd') as metric_cost_usd,
+        json_extract(tags_json, '$.provider') as tag_provider,
+        json_extract(tags_json, '$.model') as tag_model,
+        json_extract(tags_json, '$.role') as tag_role,
+        json_extract(tags_json, '$.agent') as tag_agent,
+        json_extract(tags_json, '$.caller') as tag_caller,
+        json_extract(tags_json, '$.pipeline_stage') as tag_pipeline_stage,
+        json_extract(tags_json, '$.investigation_id') as tag_investigation_id,
+        created_at
       FROM spans
       ${spanWhereSql}
     `;
@@ -834,18 +968,21 @@ export function queryDashboardOverviewFromDb(filters: TelemetryFilters = {}): Da
       : db.prepare(spanSelectSql).all()) as any[];
 
     const allWindowSpans: LightSpanRow[] = rawSpanRows.map((r) => {
-      const tags = parseJsonSafe(r.tags_json, {});
-      const inputs = parseJsonSafe(r.inputs_json, {});
-      const metrics = parseJsonSafe(r.metrics_json, {});
+      const tags: Record<string, any> = {};
+      if (r.tag_role) tags.role = r.tag_role;
+      if (r.tag_agent) tags.agent = r.tag_agent;
+      if (r.tag_caller) tags.caller = r.tag_caller;
+      if (r.tag_pipeline_stage) tags.pipeline_stage = r.tag_pipeline_stage;
+      if (r.tag_investigation_id) tags.investigation_id = r.tag_investigation_id;
       const comp = String(r.component || "");
       const rawProv =
         r.provider ||
-        metrics?.provider ||
-        tags?.provider ||
-        inputs?.provider ||
+        r.metric_provider ||
+        r.tag_provider ||
+        r.input_provider ||
         (comp.startsWith("llm.") ? comp.slice(4) : comp);
       const prov = normalizeProvider(rawProv);
-      const rawModel = metrics?.model || r.model || tags?.model || inputs?.model || "";
+      const rawModel = r.metric_model || r.model || r.tag_model || r.input_model || "";
       const model =
         rawModel && String(rawModel).trim().toLowerCase() !== "default"
           ? String(rawModel).trim()
@@ -853,7 +990,7 @@ export function queryDashboardOverviewFromDb(filters: TelemetryFilters = {}): Da
       const pTok = Number(r.prompt_tokens || 0);
       const cTok = Number(r.completion_tokens || 0);
       const tTok = Number(r.total_tokens || pTok + cTok);
-      const rawCost = Number(r.cost_usd || metrics?.cost_usd || 0);
+      const rawCost = Number(r.cost_usd || r.metric_cost_usd || 0);
       const costUsd =
         rawCost > 0
           ? rawCost
@@ -1147,15 +1284,16 @@ export function queryDashboardOverviewFromDb(filters: TelemetryFilters = {}): Da
     }
 
     // 6. Recent requests (strictly USER REQUESTS only, excluding raw internal steps)
-    const recentQuery = buildUserRequestSelectSql(whereSql, havingDurationSql, "ORDER BY start_time DESC LIMIT 100");
-    const recentRows = db.prepare(recentQuery).all(...whereParams, ...havingDurationParams) as any[];
-    const dbRecentTraces: TraceSummary[] = recentRows
-      .map(mapRequestRowToSummary)
-      .filter((t): t is TraceSummary => t !== null)
-      .map((t) => ({
-        ...t,
-        cost_usd: Number((costByRequestId.get(t.trace_id) || 0).toFixed(6)),
-      }));
+    const dbRecentTraces: TraceSummary[] = queryUserRequestsFromDb(
+      db,
+      whereSql,
+      havingDurationSql,
+      "ORDER BY start_time DESC LIMIT 100",
+      [...whereParams, ...havingDurationParams]
+    ).map((t) => ({
+      ...t,
+      cost_usd: Number((costByRequestId.get(t.trace_id) || 0).toFixed(6)),
+    }));
 
     db.close();
 
@@ -1271,13 +1409,14 @@ export function queryTracesListFromDb(limit = 50, offset = 0, status?: string): 
       }
     }
 
-    const query = buildUserRequestSelectSql("", havingStatus, "ORDER BY start_time DESC LIMIT ? OFFSET ?");
-    const rows = db.prepare(query).all(limit, offset) as any[];
+    const dbRequests = queryUserRequestsFromDb(
+      db,
+      "",
+      havingStatus,
+      "ORDER BY start_time DESC LIMIT ? OFFSET ?",
+      [limit, offset]
+    );
     db.close();
-
-    const dbRequests = rows
-      .map(mapRequestRowToSummary)
-      .filter((t): t is TraceSummary => t !== null);
 
     if (offset === 0) {
       const seenIds = new Set(dbRequests.map((t) => t.trace_id));

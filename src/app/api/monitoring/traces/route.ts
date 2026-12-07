@@ -29,7 +29,7 @@ export async function GET(request: NextRequest) {
     const backendData = await fetchBackendJson<any>(
       `/monitoring/traces?${searchParams.toString()}`,
       {},
-      15000
+      5000
     );
     if (
       backendData &&

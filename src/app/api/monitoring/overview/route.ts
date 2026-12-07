@@ -43,7 +43,7 @@ export async function GET(request: NextRequest) {
     const backendData = await fetchBackendJson<any>(
       `/monitoring/overview${qs ? `?${qs}` : ""}`,
       {},
-      15000
+      5000
     );
     if (backendData && backendData.metrics && (hasOverviewRows(backendData) || !dbData)) {
       return NextResponse.json(

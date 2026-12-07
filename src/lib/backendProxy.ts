@@ -17,7 +17,7 @@ export function getBackendApiBase(): string {
 export async function fetchBackendJson<T = any>(
   endpointPath: string,
   options: RequestInit = {},
-  timeoutMs: number = 15000
+  timeoutMs: number = 5000
 ): Promise<T | null> {
   const apiBase = getBackendApiBase();
   const controller = new AbortController();
